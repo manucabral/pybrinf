@@ -1,21 +1,35 @@
-'''This module contains all the exceptions used in PyBrinf.'''
+"""Exceptions raised by pybrinf."""
 
-class SystemBrinfError(Exception):
-    '''Raise when a system error occurs.'''
+from __future__ import annotations
+
+
 class BrinfError(Exception):
-    '''Raise when a error occurs in the Brinf module.'''
+    """Base exception for pybrinf errors."""
 
-class DatabaseError(Exception):
-    '''Raise when a error occurs in the database module.'''
 
-class BrowserError(Exception):
-    '''Raise when a error occurs from the browser.'''
+class SystemBrinfError(BrinfError):
+    """Unsupported operating system or failed system command."""
 
-class SessionError(Exception):
-    '''Raise when a session error occurs.'''
 
-class ParserError(Exception):
-    '''Raise when the parser fails.'''
+class BrowserError(BrinfError):
+    """Unsupported, missing or failed browser operation."""
 
-class FileError(Exception):
-    '''Raise then the file handling and managements fails'''
+
+class ProfileNotFoundError(BrowserError):
+    """Requested browser profile directory was not found."""
+
+
+class DatabaseError(BrinfError):
+    """Failed to copy, open or query a browser SQLite database."""
+
+
+class SessionError(BrinfError):
+    """Missing or unreadable browser session store."""
+
+
+class ParserError(SessionError):
+    """Corrupted or unsupported binary session file."""
+
+
+class FileError(BrinfError):
+    """Failed to read or write an exported file."""
