@@ -1,388 +1,434 @@
+"""Browser client for inspecting metadata, profiles, history, downloads, bookmarks and tabs."""
 
-'''
-Browser implementation for PyBrinf.
-This module is used to simulate a simple browser.
-Docstrings are written in Google style.
-'''
+from __future__ import annotations
 
-import re
+import json
 import os
 import subprocess
+import tempfile
 import urllib.request
-import json
+from pathlib import Path
+from typing import Any
 
-from pybrinf.item import Downloaded, History, Tab
+from pybrinf.bookmarks import read_chromium_bookmarks, read_firefox_bookmarks
+from pybrinf.browsers import get_browser_spec
 from pybrinf.database import Database
-from pybrinf.utilities import Utilities
-from pybrinf.session import Session
+from pybrinf.discovery import (
+    detect_browser_version,
+    discover_profiles,
+    expand_os_path,
+    is_process_running,
+    normalize_platform,
+    resolve_app_path,
+    resolve_profile_path,
+)
 from pybrinf.exceptions import BrowserError
+from pybrinf.models import (
+    BookmarkItem,
+    BrowserSpec,
+    DownloadItem,
+    HistoryItem,
+    LiveTab,
+    ProfileInfo,
+)
+from pybrinf.session import Session
+from pybrinf.utilities import Utilities
 
 
 class Browser:
-    '''
-        Browser class core.
+    """Represent a desktop web browser and provide access to its local data stores."""
 
-        Args:
-            **kwargs: The keyword arguments to initialize the browser.
-        Attributes:
-            name (str): The name of the browser.
-            fullname (str): The full name of the browser.
-            app_path (str): The path of the browser executable.
-            local_path (str): The path of the browser local data.
-            process (str): The process name of the browser.
-            progid (str): The progid of the browser.
-            chromium (bool): Whether the browser is a chromium based browser.
-    '''
+    def __init__(self, os_: str | None = None, **kwargs: Any) -> None:
+        self._os = normalize_platform(os_)
+        spec: BrowserSpec | None = kwargs.get("spec")
+        if spec is None and kwargs.get("name"):
+            spec = get_browser_spec(str(kwargs["name"]))
+        self._spec = spec
 
-    # pylint: disable=too-many-instance-attributes
-    def __init__(self, os_: str, **kwargs):
-        '''Initialize the Browser instance.'''
-        self.__os = os_
-        self.__name = kwargs.get('name', None)
-        self.__fullname = kwargs.get('fullname', None)
-        self.__app_path = kwargs.get('app_path', None)[os_]
-        self.__local_path = kwargs.get('local_path', None)[os_]
-        self.__process = kwargs.get('process', None)[os_]
-        self.__chromium = kwargs.get('chromium', None)
-        self.__dev_tools = False
+        self._key = str(kwargs.get("key") or (spec.key if spec else "") or "").lower()
+        self._name = str(kwargs.get("name") or (spec.name if spec else "") or "")
+        self._fullname = str(kwargs.get("fullname") or (spec.fullname if spec else self._name))
+        self._chromium = bool(
+            kwargs["chromium"]
+            if "chromium" in kwargs and kwargs["chromium"] is not None
+            else (spec.chromium if spec else True)
+        )
+        self._engine = "chromium" if self._chromium else "firefox"
 
-    def __str__(self):
-        '''Get the string representation of the browser.'''
+        raw_app_path = kwargs.get("app_path")
+        if isinstance(raw_app_path, dict):
+            self._default_app_template = str(raw_app_path.get(self._os, "") or "")
+        elif isinstance(raw_app_path, str):
+            self._default_app_template = raw_app_path
+        else:
+            self._default_app_template = ""
+
+        raw_local_path = kwargs.get("local_path")
+        if isinstance(raw_local_path, dict):
+            self._default_local_template = str(raw_local_path.get(self._os, "") or "")
+        elif isinstance(raw_local_path, str):
+            self._default_local_template = raw_local_path
+        else:
+            self._default_local_template = ""
+
+        raw_process = kwargs.get("process")
+        if isinstance(raw_process, dict):
+            self._process = str(raw_process.get(self._os, "") or "")
+        elif isinstance(raw_process, str):
+            self._process = raw_process
+        elif spec is not None:
+            procs = spec.processes.get(self._os, ())
+            self._process = procs[0] if procs else ""
+        else:
+            self._process = ""
+
+        self._custom_app_path: str | None = None
+        self._custom_local_path: str | None = None
+        self._dev_tools = False
+
+    @classmethod
+    def from_spec(cls, spec: BrowserSpec, os_name: str | None = None) -> Browser:
+        """Create a Browser instance from a BrowserSpec definition."""
+        platform = normalize_platform(os_name)
+        return cls(platform, **spec.to_legacy_dict())
+
+    def __str__(self) -> str:
         return f"Browser(name={self.name})"
 
-    def __repr__(self):
-        '''Get the string representation of the browser.'''
+    def __repr__(self) -> str:
         return self.__str__()
 
     def __eq__(self, other: object) -> bool:
-        '''Compare the browser with another browser.'''
+        if not isinstance(other, Browser):
+            return False
         return self.name == other.name and self.process == other.process
 
     @property
-    def __history(self) -> Database:
-        '''
-        Get the history database of the browser.
-
-        Raises:
-            BrowserError: If the browser is not installed.
-        Returns:
-            Database: The history database of the browser.
-        '''
-        if not self.installed:
-            raise BrowserError('The browser is not installed.')
-        file = 'History' if self.__chromium else 'places.sqlite'
-        path = os.path.join(self.path, file)
-        to_path = os.environ['TEMP'] if self.__os == 'win32' else '/tmp'
-        return Database(
-            path=os.path.normpath(path),
-            bypass=True,
-            to=to_path,
-        )
-
-    @ property
-    def name(self) -> str:
-        '''Get the name of the browser.'''
-        return self.__name
-
-    @ property
-    def process(self) -> str:
-        '''Get the process of the browser.'''
-        return self.__process
-
-    @ property
-    def fullname(self) -> str:
-        '''Get the fullname of the browser.'''
-        return self.__fullname
-
-    @ property
-    def version(self) -> str:
-        '''
-        Get the version of the browser.
-
-        Raises:
-            BrowserError: If the browser is not installed or cannot get the version.
-        '''
-        if not self.installed:
-            raise BrowserError('The browser is not installed.')
-        try:
-            if self.__os == 'linux':
-                process = subprocess.Popen(
-                    [self.process, '--version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                output, error = process.communicate()
-                if error:
-                    raise BrowserError(
-                        'Error while getting the browser version.')
-                return output.decode('utf-8').split().pop().strip()
-            if not self.__chromium:
-                res = subprocess.check_output([self.app_path, '--version'])
-                return res.decode('utf-8').rsplit(' ', maxsplit=1)[-1]
-            # chromium based browsers for windows
-            path = self.app_path.split('\\')[:-1]
-            files = os.listdir('/'.join(path))
-            for file in files:
-                if re.match(r'\d+\.\d+\.\d+\.\d+', file):
-                    return file
-        except Exception as exc:
-            raise BrowserError(
-                'Unknown error while getting the browser version.') from exc
-        return None
+    def key(self) -> str:
+        """Return the lowercase identifier key of the browser."""
+        return self._key or self._name.lower()
 
     @property
-    def path(self) -> str:
-        '''
-        Get the full path of the browser.
+    def name(self) -> str:
+        """Return the short display name of the browser."""
+        return self._name
 
-        Raises:
-            BrowserError: If the browser is not installed.
-        '''
-        base, path = self.__local_path.split('/', 1)
-        path = os.path.join(os.environ[base], os.path.normpath(path))
-        if self.__chromium:
-            return path
-        # for now only firefox is supported
-        try:
-            with open(f'{path}/profiles.ini', 'r', encoding='utf-8') as file:
-                profile = file.readlines()[1].split('=')[1]
-                if self.__os == 'win32':
-                    profile = profile.split('/')[1].strip()
-                if self.__os == 'win32':
-                    path = os.path.join(path, 'Profiles')
-                path = os.path.join(path, profile.strip())
-        except Exception as exc:
-            raise BrowserError(
-                'Error while getting the profile path.') from exc
-        return path
+    @property
+    def fullname(self) -> str:
+        """Return the full display name of the browser."""
+        return self._fullname
+
+    @property
+    def process(self) -> str:
+        """Return the primary executable process name of the browser."""
+        return self._process
+
+    @property
+    def chromium(self) -> bool:
+        """Return True if the browser is Chromium-based."""
+        return self._chromium
+
+    @property
+    def engine(self) -> str:
+        """Return the browser storage engine ('chromium' or 'firefox')."""
+        return self._engine
 
     @property
     def app_path(self) -> str:
-        '''
-        Get the app path of the browser.
+        """Return the resolved executable path of the browser."""
+        if self._custom_app_path is not None:
+            expanded = expand_os_path(self._custom_app_path, self._os)
+            if expanded is None:
+                raise BrowserError("Error while getting the app path.")
+            return str(expanded)
 
-        Raises:
-            BrowserError: If the browser is not installed.
-        '''
-        try:
-            base, path = self.__app_path.split('/', 1)
-            if self.__os == 'linux':
-                return os.path.join('/', path)
-            return os.path.join(os.environ[base], os.path.normpath(path))
-        except Exception as exc:
-            raise BrowserError('Error while getting the app path.') from exc
+        if self._spec is not None:
+            return str(resolve_app_path(self._spec, self._os))
+
+        expanded = expand_os_path(self._default_app_template, self._os)
+        if expanded is None:
+            raise BrowserError("Error while getting the app path.")
+        return str(expanded)
+
+    @property
+    def path(self) -> str:
+        """Return the filesystem path of the default browser profile."""
+        return str(self._resolve_profile(None).path)
+
+    def _resolve_profile(self, profile: str | None = None) -> ProfileInfo:
+        if self._spec is not None:
+            return resolve_profile_path(
+                self._spec,
+                os_name=self._os,
+                profile=profile,
+                override_local_path=self._custom_local_path,
+            )
+
+        raw_target = self._custom_local_path or self._default_local_template
+        expanded = expand_os_path(raw_target, self._os)
+        if expanded is None:
+            raise BrowserError("Error while getting the profile path.")
+        if self._chromium:
+            if profile and (expanded / profile).is_dir():
+                target = expanded / profile
+                return ProfileInfo(name=profile, path=target, display_name=profile, is_default=False)
+            if (expanded / "Default").is_dir() and not (expanded / "History").exists():
+                target = expanded / (profile or "Default")
+                return ProfileInfo(
+                    name=target.name,
+                    path=target,
+                    display_name=target.name,
+                    is_default=(target.name == "Default"),
+                )
+            return ProfileInfo(
+                name=expanded.name,
+                path=expanded,
+                display_name=expanded.name,
+                is_default=True,
+            )
+
+        fallback_spec = get_browser_spec("firefox")
+        if fallback_spec is not None:
+            return resolve_profile_path(
+                fallback_spec,
+                os_name=self._os,
+                profile=profile,
+                override_local_path=expanded,
+            )
+        raise BrowserError("Error while getting the profile path.")
+
+    def profiles(self) -> list[ProfileInfo]:
+        """Return all discovered user profiles for this browser."""
+        if self._spec is not None:
+            return discover_profiles(
+                self._spec,
+                os_name=self._os,
+                override_local_path=self._custom_local_path,
+            )
+        return [self._resolve_profile(None)]
 
     @property
     def dev_tools(self) -> bool:
-        '''
-            Get the dev tools status of the browser.
-
-            Returns:
-                bool: True if the dev tools are enabled, False otherwise.
-        '''
-        return self.__dev_tools
+        """Return True when remote debugging mode is enabled for open()."""
+        return self._dev_tools
 
     @dev_tools.setter
     def dev_tools(self, value: bool) -> None:
-        '''
-            Set the dev tools status of the browser.
-
-            Args:
-                value (bool): The value to define.
-            Raises:
-                TypeError: If the value is not a boolean.
-        '''
         if not isinstance(value, bool):
-            raise TypeError('The value must be a boolean.')
-        if not self.__chromium:
-            raise BrowserError('Dev tools are only available for chromium based browsers. Sorry')
-        self.__dev_tools = value
+            raise TypeError("The value must be a boolean.")
+        if not self._chromium:
+            raise BrowserError("Dev tools are only available for chromium based browsers. Sorry")
+        self._dev_tools = value
 
     @property
     def installed(self) -> bool:
-        '''
-        Check if the browser is installed.
-
-        Returns:
-            bool: True if the browser is installed, False otherwise.
-        '''
-        return os.path.exists(self.app_path)
+        """Return True when the browser executable exists on disk."""
+        try:
+            target = Path(self.app_path)
+        except BrowserError:
+            return False
+        return target.is_file()
 
     @property
     def running(self) -> bool:
-        '''
-        Check if the browser is running.
+        """Return True when the browser process is currently active."""
+        process_names: tuple[str, ...] = (
+            self._spec.processes.get(self._os, (self._process,))
+            if self._spec is not None
+            else (self._process,)
+        )
+        return is_process_running(process_names, browser_name=self.name, os_name=self._os)
 
-        Returns:
-            bool: True if the browser is running, False otherwise.
-        '''
-        query = Utilities.SEARCH_PROCESS.format(self.process)
-        res = subprocess.check_output(query, stderr=subprocess.PIPE).decode()
-        return bool(re.search(self.name, res))
-
-    def set_app_path(self, path: str) -> None:
-        '''
-        Set the app path of the browser.
-        IMPORTANT: This method is used when the browser is not in the default app path.
-
-        Args:
-            path (str): The path to define.
-        '''
-        self.__app_path = path
-
-    def set_local_path(self, path: str) -> None:
-        '''
-        Set the local path of the browser.
-        IMPORTANT: This method is used when the browser is not in the default local path.
-
-        Args:
-            path (str): The path to define.
-        '''
-        self.__local_path = path
-
-    def open(self) -> bool:
-        '''
-        Open a new instance of the browser.
-
-        Raises:
-            BrowserError: If the browser is not installed or if it is already running.
-        Returns:
-            bool: True if the browser is opened, False otherwise.
-        '''
+    @property
+    def version(self) -> str:
+        """Return the version string of the installed browser."""
         if not self.installed:
-            raise BrowserError('The browser is not installed.')
+            raise BrowserError("The browser is not installed.")
+        spec = self._spec or get_browser_spec(self.name)
+        if spec is None:
+            raise BrowserError("Unknown error while getting the browser version.")
+        return detect_browser_version(spec, Path(self.app_path), os_name=self._os)
+
+    def set_app_path(self, path: str | Path) -> None:
+        """Override the executable path for this browser instance."""
+        self._custom_app_path = str(path)
+
+    def set_local_path(self, path: str | Path) -> None:
+        """Override the local user data or profile directory path for this browser instance."""
+        self._custom_local_path = str(path)
+
+    def _ensure_installed(self) -> None:
+        if self._custom_local_path is not None and Path(self._custom_local_path).exists():
+            return
+        if not self.installed:
+            raise BrowserError("The browser is not installed.")
+
+    def _history_database(self, profile: str | None = None) -> tuple[Database, ProfileInfo]:
+        self._ensure_installed()
+        prof = self._resolve_profile(profile)
+        filename = "History" if self._chromium else "places.sqlite"
+        db_path = prof.path / filename
+        temp_root = os.environ.get("TEMP") if self._os == "win32" else tempfile.gettempdir()
+        return Database(path=db_path, bypass=True, to=temp_root), prof
+
+    def open(self, port: int = 9222) -> bool:
+        """Launch a new instance of the browser."""
+        if not self.installed:
+            raise BrowserError("The browser is not installed.")
         if self.running:
-            raise BrowserError('The browser is already running. Please close it first.')
+            raise BrowserError("The browser is already running. Please close it first.")
         try:
-            args = [self.app_path, '--remote-debugging-port=9222'] if self.dev_tools \
+            args = (
+                [self.app_path, f"--remote-debugging-port={int(port)}"]
+                if self.dev_tools
                 else [self.app_path]
+            )
             subprocess.Popen(args)
             return True
         except Exception as exc:
-            raise BrowserError('Error while opening the browser.') from exc
-        return False
+            raise BrowserError("Error while opening the browser.") from exc
 
-    def open_url(self, url: str) -> True:
-        '''
-        Open a url in the browser without using dev tools.
-
-        Args:
-            url (str): The url to open.
-        Raises:
-            BrowserError: If the browser is not installed or cannot be opened.
-        Returns:
-            bool: True if the browser is opened, False otherwise.
-        '''
+    def open_url(self, url: str) -> bool:
+        """Open a URL in the browser."""
         if not self.installed:
-            raise BrowserError('The browser is not installed.')
+            raise BrowserError("The browser is not installed.")
         try:
             subprocess.Popen([self.app_path, url])
             return True
         except Exception as exc:
-            raise BrowserError('Error while opening the browser.') from exc
-        return False
+            raise BrowserError("Error while opening the browser.") from exc
 
-    def session(self) -> Session:
-        '''
-        Get the last session of the browser.
-
-        Raises:
-            BrowserError: If the browser is not installed or not supported.
-        '''
+    def close(self) -> bool:
+        """Terminate running processes of the browser."""
         if not self.installed:
-            raise BrowserError('The browser is not installed.')
-        if not self.__chromium:
-            raise BrowserError('Only chromium based browsers are supported.')
-        session = Session(self.path, self.fullname)
-        return session
-
-    def close(self) -> True:
-        '''
-        Close the browser.
-
-        Raises:
-            BrowserError: If the browser is not installed or cannot be closed.
-        Returns:
-            bool: True if the browser is closed, False otherwise.
-        '''
-        if not self.installed:
-            raise BrowserError('The browser is not installed.')
-        query = Utilities.KILL_PROCESS.format(self.process)
-        if self.__os == 'linux':
-            # only google chrome
-            process = self.name.lower() if self.name == 'Chrome' else self.process
-            query = f'pkill {process}'.split()
+            raise BrowserError("The browser is not installed.")
+        if self._os == "win32":
+            cmd = ["taskkill", "/f", "/im", self.process]
+        else:
+            target = self.name.lower() if self.name == "Chrome" else self.process
+            cmd = ["pkill", "-f", target]
         try:
-            with subprocess.Popen(query, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-                out, err = proc.communicate()
-                return bool(not err and out)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            return proc.returncode == 0
         except Exception as exc:
-            raise BrowserError(
-                'Unknown error while closing the browser.') from exc
+            raise BrowserError("Unknown error while closing the browser.") from exc
 
-    def downloads(self, **kwargs) -> list[Downloaded]:
-        '''
-        Get the list of downloaded items from the browser.
+    def session(self, profile: str | None = None) -> Session:
+        """Return a Session reader for the browser's default or specified profile."""
+        self._ensure_installed()
+        prof = self._resolve_profile(profile)
+        return Session(prof.path, self.fullname, engine=self._engine, profile=prof.name)
 
-        Args:
-            limit (int): The limit of the items to get. Default is 10.
-            offset (int): The offset of the items to get. Default is 0.
-        Raises:
-            BrowserError: If the browser is not installed.
-        Returns:
-            list(Downloaded): The list of downloaded items.
-        '''
-        if not self.installed:
-            raise BrowserError('The browser is not installed.')
-        db_history = self.__history
-        db_history.connect()
-        res = db_history.execute(
-            Utilities.download_query(self.__chromium, **kwargs))
-        downloads = [Downloaded(self.fullname, *download) for download in res]
-        db_history.close()
-        return downloads
+    def downloads(self, profile: str | None = None, **kwargs: Any) -> list[DownloadItem]:
+        """Return downloaded items recorded by the browser."""
+        db_history, prof = self._history_database(profile=profile)
+        with db_history:
+            rows = db_history.execute(Utilities.download_query(self._chromium, **kwargs))
 
-    def history(self, **kwargs) -> list[History]:
-        '''
-        Get the list of history items from the browser.
+        items: list[DownloadItem] = []
+        for row in rows:
+            total_bytes = int(row[0] or 0)
+            file_path = str(row[1] or "")
+            raw_start = row[2]
+            raw_end = row[3]
+            tab_url = str(row[4] or "")
+            url = str(row[5] or "")
+            if self._chromium:
+                start_time = Utilities.webkit_to_date(raw_start)
+                end_time = Utilities.webkit_to_date(raw_end)
+            else:
+                start_time = Utilities.unix_to_date(raw_start)
+                end_time = Utilities.unix_to_date(raw_end)
+            items.append(
+                DownloadItem(
+                    browser=self.fullname,
+                    url=url,
+                    path=file_path,
+                    total_bytes=total_bytes,
+                    start_time=start_time,
+                    end_time=end_time,
+                    tab_url=tab_url,
+                    profile=prof.name,
+                )
+            )
+        return items
 
-        Args:
-            limit (int): The limit of the items to get.
-            offset (int): The offset of the items to get.
-        Raises:
-            BrowserError: If the browser is not installed.
-        Returns:
-            list: The history of the browser.
-        '''
-        if not self.installed:
-            raise BrowserError('The browser is not installed.')
-        db_history = self.__history
-        db_history.connect()
-        result = db_history.execute(
-            Utilities.website_query(self.__chromium, **kwargs))
-        history = [History(self.fullname, *history) for history in result]
-        db_history.close()
-        return history
+    def history(
+        self,
+        profile: str | None = None,
+        domain: str | None = None,
+        **kwargs: Any,
+    ) -> list[HistoryItem]:
+        """Return browsing history entries from the browser."""
+        db_history, prof = self._history_database(profile=profile)
+        with db_history:
+            rows = db_history.execute(Utilities.website_query(self._chromium, **kwargs))
 
-    def tabs(self) -> list[Tab]:
-        '''
-        Get the list of tabs from the browser in dev tools mode.
+        items: list[HistoryItem] = []
+        for row in rows:
+            url = str(row[0] or "")
+            title = str(row[1] or "")
+            visit_count = int(row[2] or 0)
+            raw_visit = row[3]
+            last_visit = (
+                Utilities.webkit_to_date(raw_visit)
+                if self._chromium
+                else Utilities.unix_to_date(raw_visit)
+            )
+            entry = HistoryItem(
+                browser=self.fullname,
+                url=url,
+                title=title,
+                visit_count=visit_count,
+                last_visit=last_visit,
+                profile=prof.name,
+            )
+            if domain and not entry.is_from(domain):
+                continue
+            items.append(entry)
+        return items
 
-        Raises:
-            BrowserError: If the browser is not installed or not supported.
-        Returns:
-            list: The list of tabs.
-        '''
-        if not self.installed:
-            raise BrowserError('The browser is not installed.')
-        if not self.__chromium:
-            raise BrowserError('Only chromium based browsers are supported.')
+    def bookmarks(self, profile: str | None = None, **kwargs: Any) -> list[BookmarkItem]:
+        """Return bookmarks stored in the browser profile."""
+        self._ensure_installed()
+        prof = self._resolve_profile(profile)
+        if self._chromium:
+            return read_chromium_bookmarks(
+                prof.path,
+                browser=self.fullname,
+                profile=prof.name,
+                limit=kwargs.get("limit"),
+                offset=int(kwargs.get("offset") or 0),
+            )
+        temp_root = os.environ.get("TEMP") if self._os == "win32" else tempfile.gettempdir()
+        return read_firefox_bookmarks(
+            prof.path,
+            browser=self.fullname,
+            profile=prof.name,
+            temp_dir=temp_root,
+            **kwargs,
+        )
+
+    def tabs(self, port: int = 9222, timeout: float = 3.0) -> list[LiveTab]:
+        """Return open page tabs exposed by the Chromium remote debugging port."""
+        if not self.installed and self._custom_local_path is None:
+            raise BrowserError("The browser is not installed.")
+        if not self._chromium:
+            raise BrowserError("Only chromium based browsers are supported.")
         if not self.dev_tools:
-            raise BrowserError('The browser is not in dev tools mode. Please enable it.')
-        tabs = []
+            raise BrowserError("The browser is not in dev tools mode. Please enable it.")
+
+        endpoint = f"http://localhost:{int(port)}/json"
         try:
-            response = urllib.request.urlopen('http://localhost:9222/json')
-            data = json.loads(response.read())
-            for tab_data in data:
-                if tab_data['type'] == 'page':
-                    tabs.append(Tab(browser=self.fullname, **tab_data))
-            return tabs
+            with urllib.request.urlopen(endpoint, timeout=timeout) as response:
+                data = json.loads(response.read().decode("utf-8", errors="replace"))
         except Exception as exc:
-            raise BrowserError('Error while getting the tabs.') from exc
+            raise BrowserError("Error while getting the tabs.") from exc
+
+        if not isinstance(data, list):
+            return []
+        return [
+            LiveTab.from_cdp(self.fullname, tab_data)
+            for tab_data in data
+            if isinstance(tab_data, dict) and tab_data.get("type") == "page"
+        ]
