@@ -1,68 +1,143 @@
-## pybrinf
+<h1 align="center">pybrinf</h1>
 
-A lightweight, zero dependencies and free Python library for extract browser information.
+<p align="center">
+<img alt="GitHub License" src="https://img.shields.io/github/license/manucabral/pybrinf">
+<img alt="GitHub Actions Workflow Status" src="https://img.shields.io/github/actions/workflow/status/manucabral/pybrinf/pylint.yml">
+</p>
 
-'Python Browser Information' allows you to extract, export or view basic information about your browser using the python language.
+<p align="center">
+Browser discovery, history, downloads, bookmarks and session reader for Python.
+</p>
 
-This project is just started, currently in development. Only supports **Windows** and **Linux**.
+`pybrinf` reads local browser data on Windows, Linux and macOS using the Python standard library. It inspects SQLite databases (`History` and `places.sqlite` with WAL copies), Chromium `SNSS` binary session files, Firefox `mozLz4` session files, bookmark stores and Chromium DevTools Protocol endpoints.
 
-### Features
-- Supports [popular browsers](https://github.com/manucabral/pybrinf/wiki#supported-browsers)
-- Detects your default browser
-- Use any installed browser
-- Get downloads or history
-- Get browser Sessions
-- Get current browser tab
+## Supported Browsers
 
-### Installation
-PyPI package is not available yet, clone it.
+| Browser | Key | Engine | History & Downloads | Bookmarks | Saved Sessions | Live DevTools Tabs |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Google Chrome | `chrome` | Chromium | Yes | Yes | Yes (`SNSS`) | Yes |
+| Mozilla Firefox | `firefox` | Firefox | Yes | Yes | Yes (`mozLz4`) | No |
+| Microsoft Edge | `edge` | Chromium | Yes | Yes | Yes (`SNSS`) | Yes |
+| Brave Browser | `brave` | Chromium | Yes | Yes | Yes (`SNSS`) | Yes |
+| Opera | `opera` | Chromium | Yes | Yes | Yes (`SNSS`) | Yes |
+| Vivaldi | `vivaldi` | Chromium | Yes | Yes | Yes (`SNSS`) | Yes |
+| Yandex Browser | `yandex` | Chromium | Yes | Yes | Yes (`SNSS`) | Yes |
+| Chromium | `chromium` | Chromium | Yes | Yes | Yes (`SNSS`) | Yes |
+| Arc | `arc` | Chromium | Yes | Yes | Yes (`SNSS`) | Yes |
+
+## Installation
+
 ```bash
 git clone https://github.com/manucabral/pybrinf.git
+cd pybrinf
+python -m pip install .
 ```
 
-### Usage
-Setting up
-```py
+Optional extras are available for `pandas` DataFrames and `pyarrow` Parquet files:
+
+```bash
+python -m pip install ".[pandas]"
+python -m pip install ".[parquet]"
+python -m pip install ".[full]"
+```
+
+For local development and running the test suite:
+
+```bash
+python -m pip install -e ".[dev,full]"
+```
+
+## Usage
+
+### Discover Installed Browsers and Profiles
+
+```python
 from pybrinf import Brinf
 
 brinf = Brinf()
-brinf.init()
+
+default = brinf.default_browser
+print(default.fullname, default.version, default.path)
+
+for browser in brinf.installed_browsers(exclude="edge"):
+    profiles = [p.name for p in browser.profiles()]
+    print(browser.name, profiles)
 ```
 
-Get downloads from all installed browsers
+### Query History, Downloads and Bookmarks
 
-```py
-for download in brinf.downloads():
-    print(download.url, download.browser)
+```python
+from pybrinf import Brinf
+
+brinf = Brinf()
+
+for entry in brinf.history(limit=10):
+    print(entry.browser, entry.last_visit, entry.title, entry.url)
+
+for download in brinf.downloads(limit=5):
+    print(download.browser, download.path, download.total_bytes)
+
+for bookmark in brinf.bookmarks(limit=10):
+    print(bookmark.browser, bookmark.folder, bookmark.title, bookmark.url)
 ```
-Get history from all installed browsers
-```py
-for website in brinf.history():
-    print(website.title, website.url)
+
+To query a specific browser or user profile directly:
+
+```python
+chrome = brinf.browser("chrome")
+work_history = chrome.history(profile="Profile 1", domain="github.com", limit=20)
 ```
-Get active tab in the browser
-```py
+
+### Read Saved Browser Sessions (`SNSS` and `mozLz4`)
+
+```python
+from pybrinf import Brinf
+
+brinf = Brinf()
 session = brinf.default_browser.session()
-tab = session.current_tab
-print(tab.url)
-```
-Get all tabs from the last session
-```py
-session = brinf.default_browser.session()
-for tabs in session.tabs()
-    print(tabs.url)
+
+current = session.current_tab
+print(current.title, current.url)
+
+for tab in session.tabs(include_closed=False):
+    print(tab.id, tab.pinned, tab.active, tab.url)
 ```
 
-Get all installed browsers in your system
-```py
-browsers = brinf.installed_browsers()
-```
-Use another installed browser
-```py
-opera = brinf.browser('opera')
+### Read Live Tabs via Chromium DevTools Protocol
+
+```python
+from pybrinf import Brinf
+
+brinf = Brinf()
+chrome = brinf.browser("chrome")
+chrome.dev_tools = True
+chrome.open(port=9222)
+
+for tab in chrome.tabs(port=9222):
+    print(tab.id, tab.title, tab.url)
 ```
 
-And more! Check out the [wiki](https://github.com/manucabral/pybrinf/wiki) for more details.
+### Export to JSON, CSV, DataFrame or Parquet
 
-### Constributions
-All constributions, bug reports or fixes and ideas are welcome.
+```python
+from pybrinf import Brinf, export_csv, export_json, save_parquet, to_dataframe
+
+brinf = Brinf()
+items = brinf.history(limit=50)
+
+export_json(items, "history.json")
+export_csv(items, "history.csv")
+
+# Requires pybrinf[pandas]
+df = to_dataframe(items)
+
+# Requires pybrinf[parquet] (works without pandas)
+save_parquet(items, "history.parquet")
+```
+
+## Verification
+
+```bash
+ruff check pybrinf tests examples
+pytest
+```
