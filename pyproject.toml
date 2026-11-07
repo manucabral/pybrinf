@@ -1,0 +1,94 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pybrinf"
+version = "0.1.0"
+description = "Browser discovery, history, downloads, bookmarks and session reader for Python."
+readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{name = "Manuel Cabral"}]
+requires-python = ">=3.9"
+keywords = [
+    "browser",
+    "history",
+    "downloads",
+    "bookmarks",
+    "sessions",
+    "tabs",
+    "chromium",
+    "firefox",
+    "snss",
+    "mozlz4",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Natural Language :: English",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Browsers",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/manucabral/pybrinf"
+"Bug Tracker" = "https://github.com/manucabral/pybrinf/issues"
+Documentation = "https://github.com/manucabral/pybrinf/blob/main/README.md"
+"Source Code" = "https://github.com/manucabral/pybrinf"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.11",
+    "build>=1.0",
+    "twine>=5.0",
+]
+pandas = [
+    "pandas>=2.0",
+]
+parquet = [
+    "pyarrow>=17.0",
+]
+full = [
+    "pandas>=2.0",
+    "pyarrow>=17.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["pybrinf*"]
+exclude = ["examples*", "tests*", "venv*"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "F",      # Pyflakes
+    "I",      # isort
+    "B",      # flake8-bugbear
+    "C4",     # flake8-comprehensions
+    "UP",     # pyupgrade
+    "FA102",  # flake8-future-annotations (PEP 604 in py39)
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pybrinf"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py", "*_test.py"]
